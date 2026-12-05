@@ -11,6 +11,7 @@
 // owning BF16 row multiplier. Output owns the physical row mapping so fused projections reuse the
 // same weight/decode mainloop without materializing a packed parent output.
 
+#include "kernels/common/fp4_compat.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
@@ -113,9 +114,13 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
 }
 
 __device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     __nv_fp8x2_e4m3 value;
     value.__x = storage;
     return static_cast<float2>(value);
+#else
+    return compat::f32x2_from_e4m3x2(storage);
+#endif
 }
 
 template <int Values, int Rows, int AccumulatorChains>

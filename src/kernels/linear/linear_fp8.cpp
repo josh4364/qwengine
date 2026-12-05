@@ -72,16 +72,34 @@ bool linear_fp8_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilog
 
 std::int32_t linear_fp8_a8_min_tokens(std::int32_t n, std::int32_t k) {
     const auto& shape = require_shape(n, k);
+#if defined(QWENGINE_SM86)
+    (void)shape;
+    return std::numeric_limits<std::int32_t>::max();
+#else
     return shape.a8 == nullptr ? std::numeric_limits<std::int32_t>::max() : shape.a8_min_tokens;
+#endif
 }
 
-bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) { return require_shape(n, k).a8 != nullptr; }
+bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) {
+#if defined(QWENGINE_SM86)
+    (void)n;
+    (void)k;
+    return false;
+#else
+    return require_shape(n, k).a8 != nullptr;
+#endif
+}
 
 std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int32_t max_tokens) {
     if (max_tokens <= 0) throw std::invalid_argument("linear_fp8_workspace_bytes: max_tokens <= 0");
     const auto& shape = require_shape(n, k);
+#if defined(QWENGINE_SM86)
+    (void)shape;
+    return 0;
+#else
     // Covers a forced A8 call at any T as well as the automatic choice.
     return shape.a8 == nullptr ? 0 : detail::fp8_a8_workspace_bytes(max_tokens, k);
+#endif
 }
 
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,
@@ -106,6 +124,7 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     detail::require_epilogue_pointers(epilogue);
 
     bool use_a8 = false;
+#if !defined(QWENGINE_SM86)
     switch (path) {
     case Fp8LinearPath::Auto: use_a8 = shape.a8 != nullptr && tokens >= shape.a8_min_tokens; break;
     case Fp8LinearPath::A16: use_a8 = false; break;
@@ -114,6 +133,11 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
         use_a8 = true;
         break;
     }
+#else
+    if (path == Fp8LinearPath::A8) {
+        throw std::invalid_argument("linear_fp8: A8 path requires sm_89+");
+    }
+#endif
 
     detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream};
     if (use_a8) {

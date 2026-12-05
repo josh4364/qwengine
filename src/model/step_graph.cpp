@@ -219,9 +219,14 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
                                   dists_->next, &in_dev_->draft_kind);
             step_set_gdn_commit(out_dev_, st.gdn_control(), s);
         }
+#if defined(QWENGINE_SM86)
+        // 7680 fold tiles / 80 = 96 exact tiles/CTA (no tail wave, 1 wave on 82-SM 3090).
+        constexpr int32_t kBackgroundFoldCtas = 80;
+#else
         // 7680 fold tiles / 128 = 60 exact tiles/CTA (no tail wave); matches the faster ~255 us
         // draft pass while leaving 42 SMs immediately available on RTX 5090.
         constexpr int32_t kBackgroundFoldCtas = 128;
+#endif
         const bool overlap_fold               = draft || dflash_;
         const cudaStream_t bg                 = overlap_fold ? fwd.fork_background(s) : nullptr;
         k::gdn_fold(st.gdn_pool(), st.gdn_records(), st.gdn_control(), T, bg ? bg : s,
@@ -349,6 +354,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
+    rt_.state().prepare_pages(p0, p0 + T, s);
     if (graph) {
         graphs_[std::size_t(T)]->launch(s);
     } else {
@@ -358,6 +364,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     StepResult r = finish(secs, draft);
+    rt_.state().promote_missed_pages(p0 + r.accepted + 1, s);
     int32_t processed[kStepMaxTokens];
     processed[0] = anchor;
     for (int32_t j = 0; j < r.accepted; ++j) processed[j + 1] = r.licensed[j];

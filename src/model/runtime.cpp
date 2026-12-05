@@ -119,15 +119,56 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.kv_format   = options_.kv;
         sopt.has_mtp     = options_.mtp;
         sopt.has_dflash  = has_dflash;
-        state_           = std::make_unique<ModelState>(sopt);
 
+        const int32_t cap_rounded = (options_.max_context + kernels::kQsaKvPageTokens - 1) /
+                                    kernels::kQsaKvPageTokens * kernels::kQsaKvPageTokens;
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
         wsopt.logit_rows = options_.logit_rows;
-        wsopt.max_blocks = (state_->capacity() + 3) / 4;
+        wsopt.max_blocks = (cap_rounded + 3) / 4;
         wsopt.dense_bf16 = options_.dense_bf16;
         wsopt.has_dflash = has_dflash;
-        workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
+
+        const std::size_t ws_bytes   = WorkspaceBuffer::device_bytes(wsopt);
+        const std::size_t full_state = ModelState::device_bytes(sopt);
+        const std::size_t non_kv     = ModelState::non_kv_device_bytes(sopt);
+        const int32_t num_qsa        = sopt.has_mtp ? kQsaCaches : kMtpCache;
+        const std::size_t page_bytes = kernels::qsa_kv_page_bytes(sopt.kv_format);
+        const int32_t total_pages    = cap_rounded / kernels::kQsaKvPageTokens;
+        std::size_t free_vram = 0, total_vram = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        constexpr std::size_t kSafetyVram = 384ull << 20;
+
+        if (const char* env = std::getenv("QWENGINE_KV_GPU_MB")) {
+            const long mb = std::atol(env);
+            if (mb > 0) {
+                const int32_t req_pages = int32_t(std::max<std::size_t>(
+                    8, (std::size_t(mb) << 20) / (std::size_t(num_qsa) * page_bytes)));
+                if (req_pages < total_pages) {
+                    sopt.gpu_kv_pages = req_pages;
+                    spdlog::info("KV cache paging forced via QWENGINE_KV_GPU_MB={}: {} GPU pages/layer (~{} tok in VRAM)",
+                                 mb, req_pages, req_pages * kernels::kQsaKvPageTokens);
+                }
+            }
+        } else if (free_vram < full_state + ws_bytes + kSafetyVram && total_pages > 8) {
+            const std::size_t fixed = non_kv + ws_bytes + kSafetyVram;
+            if (free_vram > fixed + std::size_t(num_qsa) * page_bytes * 8) {
+                const std::size_t avail_kv = free_vram - fixed;
+                const int32_t gpu_pages    = int32_t(avail_kv / (std::size_t(num_qsa) * page_bytes));
+                if (gpu_pages < total_pages) {
+                    sopt.gpu_kv_pages = gpu_pages;
+                    spdlog::info(
+                        "KV cache paging enabled: {} GPU pages/layer ({:.1f} MiB, {} tok in VRAM) + lazy mapped host RAM up to {} ctx",
+                        gpu_pages,
+                        double(gpu_pages) * std::size_t(num_qsa) * page_bytes / double(1 << 20),
+                        gpu_pages * kernels::kQsaKvPageTokens, options_.max_context);
+                }
+            }
+        }
+
+        state_     = std::make_unique<ModelState>(sopt);
+        wsopt.max_blocks = (state_->capacity() + 3) / 4;
+        workspace_ = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
 
@@ -266,6 +307,12 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
+        if (state_->is_kv_paged()) {
+            const int32_t max_chunk_tokens = std::max<int32_t>(
+                kernels::kQsaKvPageTokens,
+                (state_->gpu_kv_pages() - 2) * kernels::kQsaKvPageTokens);
+            T = std::min(T, max_chunk_tokens);
+        }
         // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
         if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
         const bool last     = done + std::size_t(T) == tokens.size();
@@ -294,6 +341,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
 
     // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
     ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+    state_->prepare_pages(p0, p0 + T, stream_);
 
     StepIo io;
     io.T             = T;
@@ -337,6 +385,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    state_->promote_missed_pages(p0 + T, stream_);
 
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
@@ -377,6 +426,7 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
     CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
                                cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    state_->on_rewind(position);
     position_  = position;
     history_   = history;
     last_rows_ = 0;
@@ -399,6 +449,10 @@ std::string ModelRuntime::summary() const {
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (state_->is_kv_paged()) {
+        o << ", kv_paged " << state_->gpu_kv_pages() * kernels::kQsaKvPageTokens
+          << " tok VRAM / host_kv " << double(state_->host_kv_bytes()) / kGiB << " GiB";
     }
     return o.str();
 }

@@ -82,7 +82,8 @@ public:
         return static_cast<const uint8_t*>(ple_buf_.device_ptr());
     }
     [[nodiscard]] std::size_t host_pinned_bytes() const noexcept {
-        return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0);
+        return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0) +
+               (state_ ? state_->host_kv_bytes() : 0);
     }
 
     // New sequence: zero all state, position 0, n-gram history at sequence start.

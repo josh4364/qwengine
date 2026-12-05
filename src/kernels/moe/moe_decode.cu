@@ -7,7 +7,9 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/fp4_compat.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/math.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/score_id_order.cuh"
@@ -31,7 +33,11 @@ constexpr int TILE = 16;                    // weight rows per block
 constexpr int UP_WARPS = 4;                 // 4 warps x 4 strided pipelined 128-col chunks = H
 constexpr int UP_ITERS = (H / 128) / UP_WARPS;
 constexpr int DOWN_GROUPS = I / 128;        // 4 column groups of W2
+#if defined(QWENGINE_SM86)
+constexpr int DOWN_PAR = 2;                 // 2 experts/round -> 256 threads -> 2 CTAs/SM (1 wave for 128 CTAs)
+#else
 constexpr int DOWN_PAR = 4;                 // 4 experts in flight per round
+#endif
 constexpr int DOWN_WARPS = DOWN_GROUPS * DOWN_PAR;  // 16 warps (512 threads)
 
 static_assert(H == 2048 && I == 512 && E == 256 && TOPK == 8 && MAXM == 8);
@@ -97,13 +103,16 @@ __device__ __forceinline__ ChunkNvfp4 load_chunk(const std::uint8_t* codes,
     return ch;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 __device__ __forceinline__ std::uint32_t f16x2_from_e4m3x2(std::uint16_t v) {
     std::uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
     return r;
 }
+#endif
 
 __device__ __forceinline__ void bf16x2_from_e2m1x4(std::uint32_t w, std::uint32_t (&b)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -114,8 +123,15 @@ __device__ __forceinline__ void bf16x2_from_e2m1x4(std::uint32_t w, std::uint32_
         "}"
         : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
         : "r"(w));
+#else
+    b[0] = compat::bf16x2_from_e2m1x2(w & 0xffu);
+    b[1] = compat::bf16x2_from_e2m1x2((w >> 8) & 0xffu);
+    b[2] = compat::bf16x2_from_e2m1x2((w >> 16) & 0xffu);
+    b[3] = compat::bf16x2_from_e2m1x2((w >> 24) & 0xffu);
+#endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 // Native Blackwell NVFP4 -> BF16x2 decode without per-element global factor (hoisted to epilogue):
 // E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, which is 100% exact in BF16 (8 sig bits).
 // Compiles to 1x F2FP.BF16.E2M1.UNPACK_B + 1x HMUL2.BF16 per pair (2 insts vs 7 insts).
@@ -137,6 +153,7 @@ __device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t
         }
     }
 }
+#endif
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
                                          std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
@@ -178,6 +195,7 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
 // pdl_wait / pdl_trigger / pdl_coherent / pdl_load_settled come from kernels/common/pdl.cuh.
 
 __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     std::uint32_t a[16], b[16];
     decode_nvfp4(f.r0, a);
     decode_nvfp4(f.r1, b);
@@ -185,6 +203,31 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
     for (int i = 0; i < 8; ++i) {
         mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
     }
+#else
+    const float a_slo = compat::f32_from_e4m3(f.r0.s & 0xffu);
+    const float a_shi = compat::f32_from_e4m3(f.r0.s >> 8);
+    const float b_slo = compat::f32_from_e4m3(f.r1.s & 0xffu);
+    const float b_shi = compat::f32_from_e4m3(f.r1.s >> 8);
+    const std::uint32_t aw[4] = {f.r0.q.x, f.r0.q.y, f.r0.q.z, f.r0.q.w};
+    const std::uint32_t bw[4] = {f.r1.q.x, f.r1.q.y, f.r1.q.z, f.r1.q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const float sa = w < 2 ? a_slo : a_shi;
+        const float sb = w < 2 ? b_slo : b_shi;
+        std::uint32_t ah[4], bh[4];
+        bf16x2_from_e2m1x4(aw[w], ah);
+        bf16x2_from_e2m1x4(bw[w], bh);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            ah[b] = pack_bf16x2(__uint_as_float(ah[b] << 16) * sa,
+                                __uint_as_float(ah[b] & 0xffff0000u) * sa);
+            bh[b] = pack_bf16x2(__uint_as_float(bh[b] << 16) * sb,
+                                __uint_as_float(bh[b] & 0xffff0000u) * sb);
+        }
+        mma_bf16(d, ah[0], bh[0], ah[1], bh[1], f.x[4 * w + 0], f.x[4 * w + 1]);
+        mma_bf16(d, ah[2], bh[2], ah[3], bh[3], f.x[4 * w + 2], f.x[4 * w + 3]);
+    }
+#endif
 }
 
 __device__ __forceinline__ std::uint64_t slot_mask(int e, int lo, int hi) {
@@ -376,7 +419,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
 // ------------------------------------------------------------------------------------- moe_down
 
 template <int MaxM>
-__global__ void __launch_bounds__(DOWN_WARPS * 32)
+__global__ void __launch_bounds__(DOWN_WARPS * 32, DOWN_PAR == 2 ? 2 : 1)
 moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
                                const std::uint8_t* __restrict__ ws,
@@ -534,6 +577,11 @@ void require(bool ok, const char* what) {
 template <typename... Params, typename... Args>
 void launch_pdl(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStream_t stream,
                 Args... args) {
+#if defined(QWENGINE_SM86)
+    (void)pdl;
+    kernel<<<grid, threads, 0, stream>>>(static_cast<Params>(args)...);
+    CUDA_CHECK(cudaGetLastError());
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
     cfg.blockDim = dim3(threads);
@@ -544,6 +592,7 @@ void launch_pdl(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cud
     cfg.attrs = attr;
     cfg.numAttrs = pdl ? 1 : 0;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<Params>(args)...));
+#endif
 }
 
 }  // namespace

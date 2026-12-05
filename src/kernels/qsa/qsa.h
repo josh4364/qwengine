@@ -55,6 +55,8 @@ void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float
 // ---------------------------------------------------------------------------------------------
 enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2 };
 
+inline constexpr int32_t kQsaMaxMissesPerStep = 256;
+
 struct QsaKvCache {
     QsaKvFormat format = QsaKvFormat::K8V4;
     int32_t capacity_tokens = 0;  // multiple of 64
@@ -62,6 +64,14 @@ struct QsaKvCache {
     void* v = nullptr;
     void* k_scale = nullptr;
     void* v_scale = nullptr;
+    // Optional dynamic page table: when non-null, page_ptrs[pos >> 6] points to the 64-token
+    // page (in VRAM or mapped pinned host RAM) containing k/k_scale/v/v_scale at fixed offsets.
+    std::uint8_t* const* page_ptrs = nullptr;
+    std::uintptr_t gpu_pool_begin  = 0;
+    std::uintptr_t gpu_pool_end    = 0;
+    std::uint32_t* miss_queued     = nullptr;
+    std::int32_t* miss_list        = nullptr;
+    std::uint32_t* miss_count      = nullptr;
 };
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
@@ -70,6 +80,8 @@ inline constexpr int32_t kQsaKvPageTokens = 64;
 size_t qsa_kv_bytes_per_token(QsaKvFormat format);
 // Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages).
 size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);
+// Bytes of a single 64-token, 2-KV-head page for `format`.
+size_t qsa_kv_page_bytes(QsaKvFormat format);
 // Carves the planes out of one allocation of qsa_kv_layer_bytes(format, capacity) bytes
 // (base 256-byte aligned). capacity_tokens is rounded up to a page multiple.
 QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_tokens);

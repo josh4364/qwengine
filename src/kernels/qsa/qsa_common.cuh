@@ -2,6 +2,7 @@
 // Only the text 1-D rotation is kept; the frequency table is HF's float32 table (rope_freq.h).
 #pragma once
 
+#include "kernels/qsa/qsa.h"
 #include "kernels/qsa/rope_freq.h"
 
 #include <cuda_runtime.h>
@@ -35,6 +36,37 @@ struct KvGeometry {
 };
 
 }  // namespace qsa
+
+// Byte offsets of each plane inside a single self-contained 64-token page (all 256-byte aligned).
+template <QsaKvFormat Format>
+struct QsaPageOffsets;
+
+template <>
+struct QsaPageOffsets<QsaKvFormat::K8V4> {
+    static constexpr std::size_t kOffK  = 0;
+    static constexpr std::size_t kOffKs = 32768;  // 2 * 64 * 256
+    static constexpr std::size_t kOffV  = 33024;  // + 2 * 64 * 2
+    static constexpr std::size_t kOffVs = 49408;  // + 2 * 64 * 128
+    static constexpr std::size_t kBytes = 51456;  // + 2 * 64 * 16
+};
+
+template <>
+struct QsaPageOffsets<QsaKvFormat::K8V8> {
+    static constexpr std::size_t kOffK  = 0;
+    static constexpr std::size_t kOffKs = 32768;
+    static constexpr std::size_t kOffV  = 33024;
+    static constexpr std::size_t kOffVs = 65792;  // + 2 * 64 * 256
+    static constexpr std::size_t kBytes = 66048;  // + 2 * 64 * 2
+};
+
+template <>
+struct QsaPageOffsets<QsaKvFormat::BF16> {
+    static constexpr std::size_t kOffK  = 0;
+    static constexpr std::size_t kOffKs = 65536;
+    static constexpr std::size_t kOffV  = 65536;  // 2 * 64 * 256 * 2
+    static constexpr std::size_t kOffVs = 131072;
+    static constexpr std::size_t kBytes = 131072;
+};
 
 static __device__ __constant__ std::uint32_t kQsaRopeInvFreqDevice[kQsaRopePairs] = {
     kQsaRopeInvFreqBits[0],  kQsaRopeInvFreqBits[1],  kQsaRopeInvFreqBits[2],

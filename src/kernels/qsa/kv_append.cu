@@ -88,7 +88,10 @@ __launch_bounds__(kWarps * 32) __global__
                                    std::uint8_t* __restrict__ cache_k,
                                    std::uint8_t* __restrict__ cache_v,
                                    __half* __restrict__ scale_k,
-                                   std::uint8_t* __restrict__ scale_v, std::int32_t tokens) {
+                                   std::uint8_t* __restrict__ scale_v,
+                                   std::uint8_t* const* __restrict__ page_ptrs,
+                                   std::int32_t tokens) {
+    using P = QsaPageOffsets<QsaKvFormat::K8V4>;
     __shared__ float scratch[kWarps][qsa::kHeadDim];
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -98,11 +101,21 @@ __launch_bounds__(kWarps * 32) __global__
     const int kv_head  = unit % qsa::kKvHeads;
     const int token    = unit / qsa::kKvHeads;
     const int position = positions[token];
+    const int lp       = paged_kv_physical_page(position);
+    std::int32_t page  = lp;
+    if (page_ptrs != nullptr) {
+        std::uint8_t* pb = page_ptrs[lp];
+        cache_k          = pb + P::kOffK;
+        scale_k          = reinterpret_cast<__half*>(pb + P::kOffKs);
+        cache_v          = pb + P::kOffV;
+        scale_v          = pb + P::kOffVs;
+        page             = 0;
+    }
     pdl_wait();
     append_k8v4_row(pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) *
                                           qsa::kHeadDim,
                     pdl_coherent(v) + static_cast<std::int64_t>(token) * v_ld + kv_head * qsa::kHeadDim,
-                    cache_k, cache_v, scale_k, scale_v, kv_head, paged_kv_physical_page(position),
+                    cache_k, cache_v, scale_k, scale_v, kv_head, page,
                     position & kPagedKVPageMask, lane, scratch[warp]);
 }
 
@@ -114,7 +127,9 @@ __launch_bounds__(kWarps * 32) __global__
                                    std::uint8_t* __restrict__ cache_k,
                                    std::uint8_t* __restrict__ cache_v,
                                    __half* __restrict__ scale_k, __half* __restrict__ scale_v,
+                                   std::uint8_t* const* __restrict__ page_ptrs,
                                    std::int32_t tokens) {
+    using P = QsaPageOffsets<QsaKvFormat::K8V8>;
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -123,8 +138,17 @@ __launch_bounds__(kWarps * 32) __global__
     const int kv_head  = unit % qsa::kKvHeads;
     const int token    = unit / qsa::kKvHeads;
     const int position = positions[token];
-    const int page     = paged_kv_physical_page(position);
+    const int lp       = paged_kv_physical_page(position);
+    std::int32_t page  = lp;
     const int offset   = position & kPagedKVPageMask;
+    if (page_ptrs != nullptr) {
+        std::uint8_t* pb = page_ptrs[lp];
+        cache_k          = pb + P::kOffK;
+        scale_k          = reinterpret_cast<__half*>(pb + P::kOffKs);
+        cache_v          = pb + P::kOffV;
+        scale_v          = reinterpret_cast<__half*>(pb + P::kOffVs);
+        page             = 0;
+    }
     pdl_wait();
     append_fp8_row(pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) *
                                          qsa::kHeadDim,
@@ -139,7 +163,10 @@ __launch_bounds__(kWarps * 32) __global__
                                    const __nv_bfloat16* __restrict__ v, std::int64_t v_ld,
                                    const std::int32_t* __restrict__ positions,
                                    __nv_bfloat16* __restrict__ cache_k,
-                                   __nv_bfloat16* __restrict__ cache_v, std::int32_t tokens) {
+                                   __nv_bfloat16* __restrict__ cache_v,
+                                   std::uint8_t* const* __restrict__ page_ptrs,
+                                   std::int32_t tokens) {
+    using P = QsaPageOffsets<QsaKvFormat::BF16>;
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -148,8 +175,17 @@ __launch_bounds__(kWarps * 32) __global__
     const int kv_head  = unit % qsa::kKvHeads;
     const int token    = unit / qsa::kKvHeads;
     const int position = positions[token];
+    const int lp       = paged_kv_physical_page(position);
+    std::int32_t page  = lp;
+    if (page_ptrs != nullptr) {
+        std::uint8_t* pb = page_ptrs[lp];
+        cache_k          = reinterpret_cast<__nv_bfloat16*>(pb + P::kOffK);
+        cache_v          = reinterpret_cast<__nv_bfloat16*>(pb + P::kOffV);
+        page             = 0;
+    }
     const std::int64_t dst =
-        paged_kv_position_offset<qsa::kHeadDim, qsa::kKvHeads>(kv_head, position, lane * 8);
+        paged_kv_element_offset<qsa::kHeadDim, qsa::kKvHeads>(page, kv_head,
+                                                              position & kPagedKVPageMask, lane * 8);
     pdl_wait();
     const __nv_bfloat16* k_row =
         pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * qsa::kHeadDim;
@@ -171,7 +207,8 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     __nv_bfloat162* __restrict__ q_out, std::uint8_t* __restrict__ cache_k,
     std::uint8_t* __restrict__ cache_v, __half* __restrict__ scale_k,
-    __half* __restrict__ scale_v) {
+    __half* __restrict__ scale_v, std::uint8_t* const* __restrict__ page_ptrs) {
+    using P = QsaPageOffsets<QsaKvFormat::K8V8>;
     __shared__ __nv_bfloat162 s_k[kFusedHeadPairs];
     pdl_trigger();
     const int lane  = static_cast<int>(threadIdx.x);
@@ -183,8 +220,15 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
         // V head: directly quantize and store V from qkv into cache_v.
         const int kv_head  = sub - (qsa::kHeads + qsa::kKvHeads);
         const int position = pdl_load_settled(&positions[token]);
-        const int page     = paged_kv_physical_page(position);
+        const int lp       = paged_kv_physical_page(position);
+        std::int32_t page  = lp;
         const int offset   = position & kPagedKVPageMask;
+        if (page_ptrs != nullptr) {
+            std::uint8_t* pb = page_ptrs[lp];
+            cache_v          = pb + P::kOffV;
+            scale_v          = reinterpret_cast<__half*>(pb + P::kOffVs);
+            page             = 0;
+        }
         pdl_wait();
         const __nv_bfloat16* v_row = pdl_coherent(qkv) +
                                      static_cast<std::int64_t>(token) * qsa::kQkvLd +
@@ -247,8 +291,16 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
 #pragma unroll
         for (int step = 0; step < 4; ++step) s_k[lane + step * kWarpSize] = out[step];
         __syncwarp();
+        const int lp      = paged_kv_physical_page(position);
+        std::int32_t page = lp;
+        if (page_ptrs != nullptr) {
+            std::uint8_t* pb = page_ptrs[lp];
+            cache_k          = pb + P::kOffK;
+            scale_k          = reinterpret_cast<__half*>(pb + P::kOffKs);
+            page             = 0;
+        }
         append_fp8_row(reinterpret_cast<const __nv_bfloat16*>(s_k), cache_k, scale_k, kv_head,
-                       paged_kv_physical_page(position), position & kPagedKVPageMask, lane);
+                       page, position & kPagedKVPageMask, lane);
     }
 }
 
@@ -271,6 +323,10 @@ size_t qsa_kv_bytes_per_token(QsaKvFormat format) {
 size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens) {
     // Every plane is a whole number of 256-byte units per page, so plane offsets stay aligned.
     return pages_for(capacity_tokens) * kQsaKvPageTokens * qsa_kv_bytes_per_token(format);
+}
+
+size_t qsa_kv_page_bytes(QsaKvFormat format) {
+    return kQsaKvPageTokens * qsa_kv_bytes_per_token(format);
 }
 
 std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tokens) {
@@ -317,16 +373,16 @@ void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_b
         CUDA_CHECK(pdl_launch(qsa_kv_append_k8v4_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
                               v_ld, positions, static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v), static_cast<__half*>(cache.k_scale),
-                              static_cast<std::uint8_t*>(cache.v_scale), tokens));
+                              static_cast<std::uint8_t*>(cache.v_scale), cache.page_ptrs, tokens));
     } else if (cache.format == QsaKvFormat::K8V8) {
         CUDA_CHECK(pdl_launch(qsa_kv_append_k8v8_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
                               v_ld, positions, static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v), static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale), tokens));
+                              static_cast<__half*>(cache.v_scale), cache.page_ptrs, tokens));
     } else {
         CUDA_CHECK(pdl_launch(qsa_kv_append_bf16_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
                               v_ld, positions, static_cast<__nv_bfloat16*>(cache.k),
-                              static_cast<__nv_bfloat16*>(cache.v), tokens));
+                              static_cast<__nv_bfloat16*>(cache.v), cache.page_ptrs, tokens));
     }
 }
 
@@ -343,7 +399,7 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
                               static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v),
                               static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale)));
+                              static_cast<__half*>(cache.v_scale), cache.page_ptrs));
         return;
     }
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream);

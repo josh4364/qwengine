@@ -7,6 +7,7 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/fp4_compat.cuh"
 #include "kernels/common/math.h"
 
 #include <cuda_bf16.h>
@@ -211,6 +212,7 @@ enum class Mode { Up, Down };
 constexpr int TN = 128, BK = 64, AS = 3, NT = 256, KCH = BK / 8;
 
 __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     std::uint32_t r;
     asm("{\n"
         ".reg .b8 b0;\n"
@@ -220,6 +222,9 @@ __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_v
         : "=r"(r)
         : "r"(byte_val));
     return r;
+#else
+    return compat::bf16x2_from_e2m1x2(byte_val);
+#endif
 }
 
 template <int K, int TM>

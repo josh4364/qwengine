@@ -5,6 +5,7 @@
 // D256 KV-cache NVFP4 codec. Unlike weight artifacts, cache rows have no matrix-level divisor:
 // every represented value is exactly E2M1(code) * E4M3(scale) for its contiguous G16 group.
 
+#include "kernels/common/fp4_compat.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/qsa/paged_kv_address.cuh"
 
@@ -19,13 +20,18 @@ namespace qwengine::kernels {
 namespace detail {
 
 __device__ __forceinline__ float decode_nvfp4_e4m3(std::uint8_t storage) {
+#if defined(QWENGINE_SM86)
+    return compat::f32_from_e4m3(storage);
+#else
     __nv_fp8x2_e4m3 value;
     value.__x = static_cast<std::uint16_t>(storage) | (static_cast<std::uint16_t>(storage) << 8);
     return static_cast<float2>(value).x;
+#endif
 }
 
 __device__ __forceinline__ void
 pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint32_t& codes_hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile("{\n"
                  ".reg .b8 b0;\n"
                  ".reg .b8 b1;\n"
@@ -51,6 +57,16 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
                    "f"(values[2].x), "f"(values[2].y), "f"(values[3].x), "f"(values[3].y),
                    "f"(values[4].x), "f"(values[4].y), "f"(values[5].x), "f"(values[5].y),
                    "f"(values[6].x), "f"(values[6].y), "f"(values[7].x), "f"(values[7].y));
+#else
+    codes_lo = static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[0].x, values[0].y)) |
+               (static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[1].x, values[1].y)) << 8) |
+               (static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[2].x, values[2].y)) << 16) |
+               (static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[3].x, values[3].y)) << 24);
+    codes_hi = static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[4].x, values[4].y)) |
+               (static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[5].x, values[5].y)) << 8) |
+               (static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[6].x, values[6].y)) << 16) |
+               (static_cast<std::uint32_t>(compat::e2m1x2_from_f32(values[7].x, values[7].y)) << 24);
+#endif
 }
 
 } // namespace detail

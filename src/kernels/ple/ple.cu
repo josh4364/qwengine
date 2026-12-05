@@ -4,6 +4,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/fp4_compat.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
 
@@ -47,6 +48,14 @@ __launch_bounds__(kDequantThreads) __global__
     __align__(16) __nv_bfloat16 out[8];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
+#if defined(QWENGINE_SM86)
+        out[4 * i + 0] = __float2bfloat16_rn(compat::f32_from_e4m3(words[i] & 0xffu) * scale);
+        out[4 * i + 1] =
+            __float2bfloat16_rn(compat::f32_from_e4m3((words[i] >> 8) & 0xffu) * scale);
+        out[4 * i + 2] =
+            __float2bfloat16_rn(compat::f32_from_e4m3((words[i] >> 16) & 0xffu) * scale);
+        out[4 * i + 3] = __float2bfloat16_rn(compat::f32_from_e4m3(words[i] >> 24) * scale);
+#else
         __nv_fp8x2_e4m3 lo, hi;
         lo.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
         hi.__x         = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
@@ -56,6 +65,7 @@ __launch_bounds__(kDequantThreads) __global__
         out[4 * i + 1] = __float2bfloat16_rn(a.y * scale);
         out[4 * i + 2] = __float2bfloat16_rn(b.x * scale);
         out[4 * i + 3] = __float2bfloat16_rn(b.y * scale);
+#endif
     }
     *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
         *reinterpret_cast<const uint4*>(out);

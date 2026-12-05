@@ -158,6 +158,10 @@ void launch_fp8_a16_narrow(const Fp8Call& call) {
 
 template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens>
 void launch_fp8_a8_mma(const Fp8Call& call) {
+#if defined(QWENGINE_SM86)
+    (void)call;
+    throw std::runtime_error("launch_fp8_a8_mma requires sm_89+");
+#else
     using Traits         = EpilogueTraits<Kind>;
     constexpr bool kPair = Traits::kPair;
     using Rows = std::conditional_t<kPair,
@@ -178,11 +182,16 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
         call.a8.codes, call.a8.scales, call.codes, call.scales, call.tokens,
         Traits::make(*call.epilogue, Geometry::kOutputRows), Rows{});
     CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 // Quantizes the activations, then runs Small for T <= SmallLimit and Large otherwise.
 template <class Geometry, LinearEpilogue Kind, class Small, int SmallLimit, class Large>
 void launch_fp8_a8(const Fp8Call& call) {
+#if defined(QWENGINE_SM86)
+    (void)call;
+    throw std::runtime_error("launch_fp8_a8 requires sm_89+");
+#else
     launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
     const auto run = [&]<class Schedule>() {
         if ((call.tokens % Schedule::kBlockTokens) == 0) {
@@ -196,6 +205,7 @@ void launch_fp8_a8(const Fp8Call& call) {
     } else {
         run.template operator()<Large>();
     }
+#endif
 }
 
 } // namespace qwengine::kernels::detail

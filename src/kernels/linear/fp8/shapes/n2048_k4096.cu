@@ -14,8 +14,14 @@ using C2   = Fp8SimtSchedule<2, 4, 16, 2, 1, Fp8SimtActivationAccess::TokenPacke
                              Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 4>;
 using C4   = Fp8SimtSchedule<2, 4, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 4>;
+#if defined(QWENGINE_SM86)
+// 2 rows/warp + 8 vals/lane eliminates all register spills at T=8 (512 CTAs on 82-SM 3090).
+using C8   = Fp8SimtSchedule<2, 2, 8, 8, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 4>;
+#else
 using C8   = Fp8SimtSchedule<2, 4, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 4>;
+#endif
 using Tile8  = Fp8A16KSplitSchedule<8, 8, 2, Fp8A16KSplitCache::Default,
                                     Fp8A16KSplitCache::Streaming,
                                     Fp8A16KSplitActivationStage::ActiveOnly, 2>;

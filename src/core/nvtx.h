@@ -1,7 +1,12 @@
 // Modified for qwengine from cinference:src/core/nvtx.h @ 383e5db. See NOTICE.
 #pragma once
 
+#if __has_include(<nvtx3/nvToolsExt.h>)
 #include <nvtx3/nvToolsExt.h>
+#define QWENGINE_HAS_NVTX 1
+#else
+#define QWENGINE_HAS_NVTX 0
+#endif
 
 #include <array>
 #include <cstddef>
@@ -124,6 +129,7 @@ enum class Name : std::size_t {
     return 0xff9c9c9cu;
 }
 
+#if QWENGINE_HAS_NVTX
 [[nodiscard]] inline nvtxDomainHandle_t domain() noexcept {
     static nvtxDomainHandle_t handle = [] {
         nvtxDomainHandle_t out = nvtxDomainCreateA("qwengine");
@@ -277,5 +283,26 @@ private:
     nvtxDomainHandle_t domain_;
     nvtxRangeId_t id_{};
 };
+#else
+class ScopedRange {
+public:
+    explicit ScopedRange(Name, Category, std::uint64_t = 0) noexcept {}
+    ScopedRange(const ScopedRange&)            = delete;
+    ScopedRange& operator=(const ScopedRange&) = delete;
+    ScopedRange(ScopedRange&&)                 = delete;
+    ScopedRange& operator=(ScopedRange&&)      = delete;
+    ~ScopedRange() noexcept                    = default;
+};
+
+class ScopedAsyncRange {
+public:
+    explicit ScopedAsyncRange(Name, Category, std::uint64_t = 0) noexcept {}
+    ScopedAsyncRange(const ScopedAsyncRange&)            = delete;
+    ScopedAsyncRange& operator=(const ScopedAsyncRange&) = delete;
+    ScopedAsyncRange(ScopedAsyncRange&&)                 = delete;
+    ScopedAsyncRange& operator=(ScopedAsyncRange&&)      = delete;
+    ~ScopedAsyncRange() noexcept                         = default;
+};
+#endif
 
 } // namespace qwengine::nvtx

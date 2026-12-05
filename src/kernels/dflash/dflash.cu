@@ -1,6 +1,7 @@
 #include "kernels/dflash/dflash.h"
 
 #include "core/device.h"
+#include "kernels/common/fp4_compat.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/score_id_order.cuh"
 #include "kernels/common/warp.cuh"
@@ -800,6 +801,12 @@ __launch_bounds__(128) __global__
         float wf[16];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(QWENGINE_SM86)
+            wf[4 * i + 0] = compat::f32_from_e4m3(words[i] & 0xffu);
+            wf[4 * i + 1] = compat::f32_from_e4m3((words[i] >> 8) & 0xffu);
+            wf[4 * i + 2] = compat::f32_from_e4m3((words[i] >> 16) & 0xffu);
+            wf[4 * i + 3] = compat::f32_from_e4m3(words[i] >> 24);
+#else
             __nv_fp8x2_e4m3 lo, hi;
             lo.__x        = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
             hi.__x        = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
@@ -809,6 +816,7 @@ __launch_bounds__(128) __global__
             wf[4 * i + 1] = a.y;
             wf[4 * i + 2] = b.x;
             wf[4 * i + 3] = b.y;
+#endif
         }
 #pragma unroll
         for (int s = 0; s < MaxRows; ++s) {
