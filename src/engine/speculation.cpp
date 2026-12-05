@@ -130,7 +130,11 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   // first draft of a source that has one), so that γ keeps being observed. The rounds between
   // probes grow with the throughput the model expects a probe to lose, which keeps that loss
   // within kProbeBudget.
-  if (!dflash_mode && (kmtp > 0 || klook > 0) && ++since_probe_ >= kProbeInterval) {
+  if (dflash_mode && best.source == SpecSource::None && kmtp > 0 && ++since_probe_ >= kProbeInterval) {
+    since_probe_ = 0;
+    ++probes_;
+    best = {SpecSource::Mtp, kmtp, value(SpecSource::Mtp, kmtp), true};
+  } else if (!dflash_mode && (kmtp > 0 || klook > 0) && ++since_probe_ >= kProbeInterval) {
     const SpecSource source = best.source != SpecSource::None
                                   ? best.source
                                   : (kmtp > 0 ? SpecSource::Mtp : SpecSource::Lookup);
